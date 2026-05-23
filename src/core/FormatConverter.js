@@ -159,6 +159,139 @@ class FormatConverter {
         return null;
     }
 
+    normalizeAudioUrl(audioSource) {
+        if (typeof audioSource === "string") {
+            return audioSource;
+        }
+
+        if (audioSource && typeof audioSource.url === "string") {
+            return audioSource.url;
+        }
+
+        return null;
+    }
+
+    getAudioMimeType(audioFormat, fallback = "audio/wav") {
+        if (typeof audioFormat !== "string" || audioFormat.trim().length === 0) {
+            return fallback;
+        }
+
+        const normalized = audioFormat.toLowerCase().trim();
+        const mimeMap = {
+            aac: "audio/aac",
+            flac: "audio/flac",
+            m4a: "audio/mp4",
+            mp3: "audio/mpeg",
+            mp4: "audio/mp4",
+            mpeg: "audio/mpeg",
+            mpga: "audio/mpeg",
+            oga: "audio/ogg",
+            ogg: "audio/ogg",
+            pcm: "audio/L16",
+            s16le: "audio/L16",
+            wav: "audio/wav",
+            webm: "audio/webm",
+        };
+
+        if (mimeMap[normalized]) {
+            return mimeMap[normalized];
+        }
+
+        if (normalized.startsWith("audio/")) {
+            return normalized;
+        }
+
+        return fallback;
+    }
+
+    async convertOpenAIAudioPartToGemini(part, sourceLabel = "OpenAI") {
+        if (!part || typeof part !== "object") {
+            return null;
+        }
+
+        if (part.type === "input_audio") {
+            const audioInput = part.input_audio;
+            const base64Data = typeof audioInput?.data === "string" ? audioInput.data : null;
+            if (!base64Data) {
+                this.logger.warn(`[Adapter] Skipping ${sourceLabel} input_audio part because no base64 data was provided.`);
+                return {
+                    text: "[System Note: Skipped an audio input because input_audio.data was missing]",
+                };
+            }
+
+            return {
+                inlineData: {
+                    data: base64Data,
+                    mimeType: this.getAudioMimeType(audioInput?.format),
+                },
+            };
+        }
+
+        if (part.type !== "audio_url") {
+            return null;
+        }
+
+        const audioUrl = this.normalizeAudioUrl(part.audio_url);
+        if (!audioUrl) {
+            this.logger.warn(`[Adapter] Skipping ${sourceLabel} audio_url part because no string URL was provided.`);
+            return {
+                text: "[System Note: Skipped an audio input because audio_url was not a string URL]",
+            };
+        }
+
+        if (audioUrl.startsWith("data:")) {
+            const match = audioUrl.match(/^data:([^;]+);base64,(.+)$/);
+            if (match) {
+                return {
+                    inlineData: {
+                        data: match[2],
+                        mimeType: match[1],
+                    },
+                };
+            }
+
+            this.logger.warn(
+                `[Adapter] Skipping ${sourceLabel} audio_url part because the data URL format is unsupported.`
+            );
+            return {
+                text: "[System Note: Skipped an audio input because audio_url data URL format was unsupported]",
+            };
+        }
+
+        if (!audioUrl.match(/^https?:\/\//)) {
+            this.logger.warn(
+                `[Adapter] Skipping ${sourceLabel} audio_url part because URL format is unsupported: ${audioUrl}`
+            );
+            return {
+                text: "[System Note: Skipped an audio input because audio_url format was unsupported]",
+            };
+        }
+
+        try {
+            this.logger.info(`[Adapter] Downloading audio from URL: ${audioUrl}`);
+            const response = await axios.get(audioUrl, {
+                responseType: "arraybuffer",
+            });
+            const audioBuffer = Buffer.from(response.data, "binary");
+            const base64Data = audioBuffer.toString("base64");
+            let mimeType = response.headers["content-type"];
+            if (!mimeType || mimeType === "application/octet-stream") {
+                mimeType = mime.lookup(audioUrl) || "audio/mpeg";
+            }
+            return {
+                inlineData: {
+                    data: base64Data,
+                    mimeType,
+                },
+            };
+        } catch (error) {
+            this.logger.error(`[Adapter] Failed to download or process audio from URL: ${audioUrl}`, error);
+            return {
+                text: `[System Note: Failed to load audio from ${audioUrl}]`,
+            };
+        }
+    }
+
     /**
      * Ensure thoughtSignature is present in Gemini native format requests
      * This handles direct Gemini API calls where functionCall may lack thoughtSignature
@@ -700,6 +833,11 @@ class FormatConverter {
                     if (part.type === "text") {
                         const textPart = { text: part.text };
                         googleParts.push(textPart);
+                    } else if (part.type === "input_audio" || part.type === "audio_url") {
+                        const audioPart = await this.convertOpenAIAudioPartToGemini(part, "OpenAI");
+                        if (audioPart) {
+                            googleParts.push(audioPart);
+                        }
                     } else if (part.type === "image_url" && part.image_url) {
                         const dataUrl = this.normalizeImageUrl(part.image_url);
                         if (!dataUrl) {
@@ -3041,6 +3179,14 @@ class FormatConverter {
                             for (const contentPart of item.content) {
                                 if (contentPart.type === "text" || contentPart.type === "input_text") {
                                     googleParts.push({ text: contentPart.text });
+                                } else if (contentPart.type === "input_audio" || contentPart.type === "audio_url") {
+                                    const audioPart = await this.convertOpenAIAudioPartToGemini(
+                                        contentPart,
+                                        "OpenAI Response API"
+                                    );
+                                    if (audioPart) {
+                                        googleParts.push(audioPart);
+                                    }
                                 } else if (contentPart.type === "image_url" || contentPart.type === "input_image") {
                                     const imageUrl = this.normalizeImageUrl(contentPart.image_url);
                                     if (!imageUrl) {
