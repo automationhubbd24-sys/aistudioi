@@ -11,6 +11,7 @@
  */
 const AuthSwitcher = require("../auth/AuthSwitcher");
 const FormatConverter = require("./FormatConverter");
+const Busboy = require("busboy");
 const { isUserAbortedError } = require("../utils/CustomErrors");
 const { QueueClosedError, QueueTimeoutError } = require("../utils/MessageQueue");
 
@@ -1039,6 +1040,139 @@ class RequestHandler {
                 this.connectionRegistry.removeMessageQueue(requestId, "request_complete");
                 if (!res.writableEnded) res.end();
             }
+        } finally {
+            this._finalizeTrackedRequest(requestId, res);
+        }
+    }
+
+    // Process OpenAI Transcription requests
+    async processOpenAITranscriptionRequest(req, res) {
+        const requestId = this._generateRequestId();
+        this.logger.info(`[Transcription] Processing transcription request, request ID: ${requestId}`);
+        this._startTrackedRequest(requestId, req, {
+            apiFormat: "openai",
+            isStreaming: false,
+            requestCategory: "generation",
+            streamMode: null,
+        });
+        this._setResponseApiFormat(res, "openai");
+
+        try {
+            if (!(await this._ensureBrowserBackedRequestReady(res, { waitErrorType: "service_unavailable" }))) {
+                return;
+            }
+
+            // Parse multipart/form-data using busboy
+            const parseResult = await new Promise((resolve, reject) => {
+                const busboy = Busboy({ headers: req.headers });
+                const result = { fields: {}, file: null };
+
+                busboy.on("file", (name, file, info) => {
+                    const { mimeType } = info;
+                    const chunks = [];
+                    file.on("data", data => chunks.push(data));
+                    file.on("end", () => {
+                        result.file = {
+                            buffer: Buffer.concat(chunks),
+                            mimeType,
+                        };
+                    });
+                });
+
+                busboy.on("field", (name, value) => {
+                    result.fields[name] = value;
+                });
+
+                busboy.on("finish", () => resolve(result));
+                busboy.on("error", err => reject(err));
+
+                // Pipe the raw body buffer to busboy
+                if (req.rawBody) {
+                    busboy.end(req.rawBody);
+                } else {
+                    req.pipe(busboy);
+                }
+            });
+
+            if (!parseResult.file) {
+                return this._sendErrorResponse(res, 400, "No audio file provided in the request.", "invalid_request_error");
+            }
+
+            const model = parseResult.fields.model || "gemini-2.0-flash-exp"; // Fallback to a capable model
+            const language = parseResult.fields.language || "en";
+            const prompt =
+                parseResult.fields.prompt ||
+                `Transcribe this audio. Language: ${language}. Output ONLY the transcription text, no extra commentary.`;
+
+            // Prepare Gemini request
+            const googleBody = {
+                contents: [
+                    {
+                        parts: [
+                            { text: prompt },
+                            {
+                                inlineData: {
+                                    data: parseResult.file.buffer.toString("base64"),
+                                    mimeType: parseResult.file.mimeType,
+                                },
+                            },
+                        ],
+                    },
+                ],
+            };
+
+            const proxyRequest = {
+                body: JSON.stringify(googleBody),
+                headers: { "Content-Type": "application/json" },
+                is_generative: true,
+                method: "POST",
+                path: `/v1beta/models/${model}:generateContent`,
+                query_params: {},
+                request_id: requestId,
+                streaming_mode: "fake",
+            };
+            this._initializeProxyRequestAttempt(proxyRequest);
+
+            try {
+                const messageQueue = this.connectionRegistry.createMessageQueue(
+                    requestId,
+                    this.currentAuthIndex,
+                    proxyRequest.request_attempt_id
+                );
+                this._setupClientDisconnectHandler(res, requestId);
+
+                // We need to capture the response and convert it to OpenAI transcription format
+                let fullBody = "";
+                let receiving = true;
+                while (receiving) {
+                    const message = await messageQueue.dequeue(this.timeouts.FAKE_STREAM);
+                    if (message.type === "STREAM_END") {
+                        receiving = false;
+                        break;
+                    }
+                    if (message.event_type === "error") {
+                        throw new Error(message.message);
+                    }
+                    if (message.event_type === "chunk" && message.data) {
+                        fullBody += message.data;
+                    }
+                }
+
+                const geminiResponse = JSON.parse(fullBody);
+                const text = geminiResponse.candidates?.[0]?.content?.parts?.[0]?.text || "";
+
+                // OpenAI Transcription format is simply { text: "..." }
+                res.status(200).json({ text: text.trim() });
+                this.logger.info(`✅ [Transcription] Response completed, request ID: ${requestId}`);
+            } catch (error) {
+                this._handleRequestError(error, res, requestId);
+            } finally {
+                this.connectionRegistry.removeMessageQueue(requestId, "request_complete");
+                if (!res.writableEnded) res.end();
+            }
+        } catch (error) {
+            this.logger.error(`❌ [Transcription] Error: ${error.message}`);
+            this._sendErrorResponse(res, 500, error.message);
         } finally {
             this._finalizeTrackedRequest(requestId, res);
         }
